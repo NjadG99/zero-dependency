@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Build outputs (keep the .pyz file as it's the deliverable)
+# Note: We want to keep outputs/spreadsheet.pyz but exclude pycache in outputs
+outputs/__pycache__/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Claude
+.claude/
