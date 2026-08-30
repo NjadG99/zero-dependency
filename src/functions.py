@@ -124,6 +124,46 @@ def func_if(args: List[Any]) -> Any:
         return else_value
 
 
+def func_concat(args: List[Any]) -> Any:
+    """CONCAT concatenates string values."""
+    # If any argument is an error, propagate the error
+    for arg in args:
+        if is_error(arg):
+            return arg
+    # Convert all arguments to strings and concatenate
+    return "".join(str(arg) for arg in args)
+
+
+def func_len(args: List[Any]) -> Any:
+    """LEN returns the length of a string."""
+    if len(args) != 1:
+        return ERR_VALUE
+    arg = args[0]
+    if is_error(arg):
+        return arg
+    return len(str(arg))
+
+
+def func_upper(args: List[Any]) -> Any:
+    """UPPER converts a string to uppercase."""
+    if len(args) != 1:
+        return ERR_VALUE
+    arg = args[0]
+    if is_error(arg):
+        return arg
+    return str(arg).upper()
+
+
+def func_lower(args: List[Any]) -> Any:
+    """LOWER converts a string to lowercase."""
+    if len(args) != 1:
+        return ERR_VALUE
+    arg = args[0]
+    if is_error(arg):
+        return arg
+    return str(arg).lower()
+
+
 # Function dispatch table (deterministic order)
 FUNCTIONS = {
     "SUM": func_sum,
@@ -132,6 +172,10 @@ FUNCTIONS = {
     "MAX": func_max,
     "COUNT": func_count,
     "IF": func_if,
+    "CONCAT": func_concat,
+    "LEN": func_len,
+    "UPPER": func_upper,
+    "LOWER": func_lower,
 }
 
 

@@ -192,6 +192,10 @@ def apply_unary(op: str, value: Any) -> Any:
 
 def apply_binary(op: str, left: Any, right: Any) -> Any:
     """Apply binary operator."""
+    # String concatenation operator
+    if op == "&":
+        return str(left) + str(right)
+
     # Arithmetic operators
     if op in ("+", "-", "*", "/", "^"):
         return apply_arithmetic(op, left, right)

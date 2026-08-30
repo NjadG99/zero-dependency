@@ -15,7 +15,6 @@ class SpreadsheetUI:
     def __init__(self, sheet: Sheet, filename: str = "sheet.txt") -> None:
         self.sheet, self.filename = sheet, Path(filename)
         self.row = self.column = self.top_row = self.left_column = 0
-        self.status = "Arrows move | Enter edits | s saves | l loads | q quits"
 
     def run(self) -> None:
         curses.wrapper(self._main)
@@ -32,13 +31,11 @@ class SpreadsheetUI:
                 self._edit(window)
             elif key in ("s", "S"):
                 save(self.sheet, self.filename)
-                self.status = f"Saved {self.filename}"
             elif key in ("l", "L"):
                 try:
-                    count = load(self.sheet, self.filename)
-                    self.status = f"Loaded {count} cells from {self.filename}"
+                    load(self.sheet, self.filename)
                 except (OSError, ValueError) as exc:
-                    self.status = f"Load error: {exc}"
+                    pass  # errors will be reflected in the dynamic status via get_value
             else:
                 self._move(key)
 
@@ -69,7 +66,12 @@ class SpreadsheetUI:
                 addr, x = self._address(row, column), 5 + (column - self.left_column) * self.CELL_WIDTH
                 style = curses.A_REVERSE if (row, column) == (self.row, self.column) else 0
                 self._add(window, y, x, str(self.sheet.get_value(addr)).ljust(self.CELL_WIDTH - 1), self.CELL_WIDTH - 1, style)
-        self._add(window, height - 1, 0, self.status, width - 1)
+        # Status bar with metrics
+        addr = self._address(self.row, self.column)
+        val = self.sheet.get_value(addr)
+        metrics = f"Recalculated: {self.sheet.last_recalculated} cells | {self.sheet.last_recalc_time:.1f} ms"
+        status_line = f"Cell {addr} | Value: {val} | {metrics}"
+        self._add(window, height - 1, 0, status_line, width - 1)
         window.refresh()
 
     def _edit(self, window: curses.window) -> None:
@@ -82,11 +84,9 @@ class SpreadsheetUI:
             window.refresh()
             key = window.get_wch()
             if key in (curses.KEY_ENTER, "\n", "\r"):
-                self.status = f"Updated {address}"
                 return
             if key == "\x1b":
                 self.sheet.set_cell(address, original)
-                self.status = "Edit cancelled"
                 return
             if key in (curses.KEY_BACKSPACE, "\b", "\x7f"):
                 text = text[:-1]

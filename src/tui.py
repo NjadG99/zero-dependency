@@ -21,7 +21,6 @@ class TerminalUI:
     def __init__(self, sheet: Sheet, filename: str = "sheet.txt") -> None:
         self.sheet, self.filename = sheet, Path(filename)
         self.row = self.column = self.top_row = self.left_column = 0
-        self.status = "Arrows move | Enter edits | Esc cancels | s saves | l loads | q quits"
         self._unix_terminal_state: list[object] | None = None
 
     def run(self) -> None:
@@ -137,7 +136,12 @@ class TerminalUI:
                     value = f"[{value[:self.CELL_WIDTH - 3]}]"
                 cells.append(self._fit(value, self.CELL_WIDTH - 1))
             lines.append(f"{row + 1:>3} |" + "|".join(cells))
-        lines.append(self._fit(self.status, width))
+        # Status bar with metrics
+        addr = self._address(self.row, self.column)
+        val = self.sheet.get_value(addr)
+        metrics = f"Recalculated: {self.sheet.last_recalculated} cells | {self.sheet.last_recalc_time:.1f} ms"
+        status_line = f"Cell {addr} | Value: {val} | {metrics}"
+        lines.append(self._fit(status_line, width))
         self._write("\x1b[H\x1b[2J" + "\n".join(lines))
 
     @staticmethod
@@ -163,11 +167,9 @@ class TerminalUI:
             self._draw("".join(text))
             key = self._read_key(editing=True)
             if key == "ENTER":
-                self.status = f"Updated {address}"
                 return
             if key == "ESC":
                 self.sheet.set_cell(address, original)
-                self.status = "Edit cancelled"
                 return
             if key == "BACKSPACE":
                 text = text[:-1]

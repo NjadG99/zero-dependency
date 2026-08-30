@@ -12,7 +12,8 @@ Core responsibilities:
 """
 
 import re
-from typing import List, Set, Dict, Optional
+import time
+from typing import List, Set, Dict, Optional, Tuple
 from collections import deque
 
 
@@ -213,32 +214,45 @@ class DependencyGraph:
 
     def has_cycle(self, start_cell: str) -> bool:
         """
-        Detect cycle reachable from start_cell using DFS.
+        Detect cycle reachable from start_cell using iterative DFS.
         Traverses forward dependency edges (deps).
-        Uses two sets: visited (seen anytime) and active (current recursion path).
+        Returns True if a cycle is found, False otherwise.
         """
         start_cell = self._normalize(start_cell)
 
-        visited: Set[str] = set()
-        active: Set[str] = set()
+        visited: Set[str] = set()  # Nodes completely processed
+        rec_stack: Set[str] = set()  # Nodes in the current DFS path
+        # Stack for DFS: each element is (node, neighbor_list, index)
+        # We'll store the node and an iterator over its dependencies, but we need to be able to resume.
+        # Instead, we store the node and the list of dependencies, and an index.
+        stack: List[Tuple[str, List[str], int]] = []
 
-        def dfs(node: str) -> bool:
-            if node in active:
-                return True  # Cycle detected
-            if node in visited:
-                return False  # Already processed, no cycle from here
+        # Initialize
+        visited.add(start_cell)
+        rec_stack.add(start_cell)
+        neighbors = list(self.deps.get(start_cell, set()))
+        stack.append((start_cell, neighbors, 0))
 
-            visited.add(node)
-            active.add(node)
+        while stack:
+            node, neighbors, index = stack[-1]
+            if index < len(neighbors):
+                neighbor = neighbors[index]
+                # Increment the index for the current node
+                stack[-1] = (node, neighbors, index + 1)
+                if neighbor in rec_stack:
+                    return True  # Cycle detected
+                if neighbor not in visited:
+                    visited.add(neighbor)
+                    rec_stack.add(neighbor)
+                    neighbor_neighbors = list(self.deps.get(neighbor, set()))
+                    stack.append((neighbor, neighbor_neighbors, 0))
+                # If neighbor is visited and not in rec_stack, we just continue
+            else:
+                # Done with this node
+                rec_stack.remove(node)
+                stack.pop()
 
-            for dep in self.deps.get(node, set()):
-                if dfs(dep):
-                    return True
-
-            active.remove(node)
-            return False
-
-        return dfs(start_cell)
+        return False
 
     def _collect_affected(self, changed_cell: str) -> Set[str]:
         """
@@ -310,14 +324,34 @@ class DependencyGraph:
 
         return result
 
+    def _recalc_order_timed(self, changed_cell: str) -> Tuple[List[str], float]:
+        """
+        Return cells that need recalculation after changed_cell is modified,
+        in dependency-first order (dependencies before dependents), and the elapsed time.
+        Does not include changed_cell itself.
+        """
+        affected = self._collect_affected(changed_cell)
+        start = time.perf_counter()
+        order = self._topological_sort(affected)
+        end = time.perf_counter()
+        return order, end - start
+
     def recalc_order(self, changed_cell: str) -> List[str]:
         """
         Return cells that need recalculation after changed_cell is modified,
         in dependency-first order (dependencies before dependents).
         Does not include changed_cell itself.
         """
-        affected = self._collect_affected(changed_cell)
-        return self._topological_sort(affected)
+        order, _ = self._recalc_order_timed(changed_cell)
+        return order
+
+    def get_recalc_order_metrics(self, changed_cell: str) -> Tuple[int, float]:
+        """
+        Return (number of affected cells, elapsed time in seconds) for the transitive dependents
+        of changed_cell (excluding changed_cell itself).
+        """
+        order, elapsed = self._recalc_order_timed(changed_cell)
+        return len(order), elapsed
 
     def full_topological_order(self) -> List[str]:
         """

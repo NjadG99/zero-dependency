@@ -7,6 +7,7 @@ dependency graph into the model used by the terminal UI and storage layer.
 from __future__ import annotations
 
 import re
+import time
 from typing import Any, Iterable
 
 from src.depgraph import DependencyGraph, normalize_cell
@@ -27,6 +28,8 @@ class Sheet:
         self.values: dict[str, Any] = {}
         self._asts: dict[str, object] = {}
         self.graph = DependencyGraph()
+        self.last_recalculated = 0
+        self.last_recalc_time = 0.0
 
     def set_cell(self, address: str, source: Any, *, recalculate: bool = True) -> None:
         """Set a literal or formula and only recompute its dependents."""
@@ -39,17 +42,21 @@ class Sheet:
             self.graph.set_formula(address, "")
         else:
             self.cells[address] = source
+            # Remove old dependencies
+            self.graph.set_formula(address, "")
             if source.startswith("="):
-                self.graph.set_formula(address, source)
                 try:
-                    self._asts[address] = parse_formula(source)
+                    ast = parse_formula(source)
+                    self._asts[address] = ast
+                    # Set new dependencies
+                    self.graph.set_formula(address, source)
                     self.values.pop(address, None)
                 except FormulaError as exc:
                     self._asts.pop(address, None)
                     self.values[address] = f"{ERR_PARSE} {exc}"
             else:
                 self._asts.pop(address, None)
-                self.graph.set_formula(address, "")
+                # For literals, graph already cleared above
                 self.values[address] = self._literal(source)
         if recalculate:
             self.recalculate({address})
@@ -82,19 +89,32 @@ class Sheet:
             self.set_cell(address, source, recalculate=False)
         self.recalculate_all()
 
-    def recalculate(self, changed_cells: Iterable[str]) -> dict[str, Any]:
-        """Recompute changed cells and their transitive dependents only."""
+    def recalculate(self, changed_cells: Iterable[str] | None = None) -> dict[str, Any]:
+        """Recompute changed cells and their transitive dependents only.
+        If changed_cells is None, recalculate the whole sheet."""
+        start = time.perf_counter()
+        if changed_cells is None:
+            return self.recalculate_all()
         changed = {self._address(cell) for cell in changed_cells}
         affected = set(changed)
         for cell in changed:
             affected.update(self.graph.recalc_order(cell))
         self._calculate(affected)
-        return {cell: self.get_value(cell) for cell in affected}
+        result = {cell: self.get_value(cell) for cell in affected}
+        end = time.perf_counter()
+        self.last_recalculated = len(result)
+        self.last_recalc_time = (end - start) * 1000  # milliseconds
+        return result
 
     def recalculate_all(self) -> dict[str, Any]:
         """Evaluate formulas after a bulk load in dependency-first order."""
+        start = time.perf_counter()
         self._calculate(set(self.cells))
-        return dict(self.values)
+        result = dict(self.values)
+        end = time.perf_counter()
+        self.last_recalculated = len(result)
+        self.last_recalc_time = (end - start) * 1000  # milliseconds
+        return result
 
     def _calculate(self, affected: set[str]) -> None:
         cyclic = {cell for cell in self._asts if self.graph.has_cycle(cell)}
@@ -129,3 +149,11 @@ class Sheet:
             return normalise_cell(address.strip())
         except ValueError as exc:
             raise ValueError(f"invalid cell address {address!r}") from exc
+
+    def save(self, path: str | Path) -> None:
+        from src.storage import save
+        save(self, path)
+
+    def load(self, path: str | Path) -> int:
+        from src.storage import load
+        return load(self, path)

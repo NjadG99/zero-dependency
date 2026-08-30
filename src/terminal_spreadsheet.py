@@ -119,7 +119,7 @@ class Parser:
         if self.current.kind == "^": self.eat("^"); node = Binary("^", node, self.power())
         return node
     def unary(self) -> object:
-        if self.current.kind in ("+", "-"): return Unary(self.eat(self.current.kind).kind, self.unary())
+        if self.current.kind in ("+", "-"): return Unary(self.eat(self.current.kind).kind, self.power())
         return self.primary()
     def primary(self) -> object:
         token = self.current
