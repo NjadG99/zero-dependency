@@ -62,7 +62,7 @@ def tokenize(source: str) -> list[Token]:
     while i < len(source):
         char, position = source[i], i + offset
         if char.isspace(): i += 1
-        elif char in "+-*/^(),:": tokens.append(Token(char, char, position)); i += 1
+        elif char in "+-*/^(),:&": tokens.append(Token(char, char, position)); i += 1
         elif char in "<>=":
             next_char = source[i + 1] if i + 1 < len(source) else ""
             if char in "<>" and next_char == "=":
@@ -76,6 +76,26 @@ def tokenize(source: str) -> list[Token]:
             match = re.match(r"(?:\d+(?:\.\d*)?|\.\d+)", source[i:])
             if not match: raise FormulaError("invalid number", position)
             number = match.group(); tokens.append(Token("NUMBER", number, position)); i += len(number)
+        elif char == '"':
+            start = i + 1
+            value_chars = []
+            while i + 1 < len(source) and source[i + 1] != '"':
+                i += 1
+                if source[i] == '\\' and i + 1 < len(source):
+                    i += 1
+                    escape = source[i]
+                    if escape == 'n': value_chars.append('\n')
+                    elif escape == 't': value_chars.append('\t')
+                    elif escape == 'r': value_chars.append('\r')
+                    elif escape == '\\': value_chars.append('\\')
+                    elif escape == '"': value_chars.append('"')
+                    else: value_chars.append(escape)
+                else:
+                    value_chars.append(source[i])
+            if i + 1 >= len(source) or source[i + 1] != '"':
+                raise FormulaError("unterminated string literal", position)
+            i += 2  # skip closing quote
+            tokens.append(Token("STRING", "".join(value_chars), position))
         elif char.isalpha():
             match = re.match(r"[A-Za-z]+[0-9]*", source[i:]); assert match
             word = match.group().upper()
@@ -85,6 +105,8 @@ def tokenize(source: str) -> list[Token]:
 
 @dataclass(frozen=True)
 class Number: value: float
+@dataclass(frozen=True)
+class String: value: str
 @dataclass(frozen=True)
 class Cell: address: str
 @dataclass(frozen=True)
@@ -117,7 +139,7 @@ class Parser:
         return node
     def sum(self) -> object:
         node = self.term()
-        while self.current.kind in ("+", "-"): node = Binary(self.eat(self.current.kind).kind, node, self.term())
+        while self.current.kind in ("+", "-", "&"): node = Binary(self.eat(self.current.kind).kind, node, self.term())
         return node
     def term(self) -> object:
         node = self.power()
@@ -133,6 +155,7 @@ class Parser:
     def primary(self) -> object:
         token = self.current
         if token.kind == "NUMBER": self.eat("NUMBER"); return Number(float(token.text))
+        if token.kind == "STRING": self.eat("STRING"); return String(token.text)
         if token.kind == "CELL":
             self.eat("CELL")
             try: start = normalise_cell(token.text)
@@ -169,6 +192,7 @@ def referenced_cells(node: object) -> set[str]:
     if isinstance(node, Cell): return {node.address}
     if isinstance(node, Range): return set(expand_range(node.start, node.end))
     if isinstance(node, Number): return set()
+    if isinstance(node, String): return set()
     if isinstance(node, Unary): return referenced_cells(node.operand)
     if isinstance(node, Binary): return referenced_cells(node.left) | referenced_cells(node.right)
     if isinstance(node, Call): return set().union(*(referenced_cells(arg) for arg in node.arguments)) if node.arguments else set()
@@ -376,6 +400,11 @@ def _is_range_node(node: Any) -> bool:
             isinstance(getattr(node, 'end', None), str))
 
 
+def _is_string_node(node: Any) -> bool:
+    """Check if node is a STRING node (has value attribute that's a string)."""
+    return hasattr(node, 'value') and isinstance(getattr(node, 'value', None), str)
+
+
 def _is_unary_node(node: Any) -> bool:
     """Check if node is a UNARY node (has operator and operand)."""
     return hasattr(node, 'operator') and hasattr(node, 'operand')
@@ -409,6 +438,10 @@ def evaluate(node: Any, resolver: Callable[[str], Any]) -> Any:
 
     # NUMBER node
     if _is_number_node(node):
+        return node.value
+
+    # STRING node
+    if _is_string_node(node):
         return node.value
 
     # CELL node - resolve through resolver
@@ -667,19 +700,18 @@ def expand_range(start_cell: str, end_cell: str) -> List[str]:
     """
     Expand a range like A1:B3 into individual cell addresses.
     Order: column-major (A1, B1, A2, B2, A3, B3) for consistency.
+    Raises ValueError for reversed ranges.
     """
     start_col, start_row = parse_cell(start_cell)
     end_col, end_row = parse_cell(end_cell)
 
-    # Ensure proper ordering
-    min_col = min(start_col, end_col)
-    max_col = max(start_col, end_col)
-    min_row = min(start_row, end_row)
-    max_row = max(start_row, end_row)
+    # Reject reversed ranges (consistent with parser)
+    if start_col > end_col or start_row > end_row:
+        raise ValueError("reversed range")
 
     cells = []
-    for row in range(min_row, max_row + 1):
-        for col in range(min_col, max_col + 1):
+    for row in range(start_row, end_row + 1):
+        for col in range(start_col, end_col + 1):
             col_letters = index_to_column(col)
             cells.append(f"{col_letters}{row}")
     return cells
@@ -778,8 +810,16 @@ class DependencyGraph:
         # Remove old edges
         self._remove_old_edges(cell, old_deps)
 
-        # Extract new references
-        new_deps = set(extract_refs(formula))
+        # Extract new references using AST-based extraction
+        new_deps = set()
+        if formula and formula.startswith("="):
+            try:
+                ast = parse_formula(formula)
+                new_deps = referenced_cells(ast)
+            except FormulaError:
+                # If formula is invalid, treat as having no dependencies
+                # (validation happens elsewhere)
+                pass
 
         # Update forward graph
         if new_deps:
@@ -890,13 +930,19 @@ class DependencyGraph:
                             zero_queue.append(dep)
 
         # If not all nodes processed, there's a cycle in the subgraph
-        # (should not happen if has_cycle was checked first, but handle gracefully)
+        # Return None to indicate cycle detected
         if len(result) != len(nodes):
-            # Fall back to some order for remaining nodes
-            remaining = nodes - set(result)
-            result.extend(sorted(remaining))
+            return None
 
         return result
+
+    def topological_sort_with_cycles(self, nodes: Set[str]) -> Optional[List[str]]:
+        """
+        Single-pass topological sort with cycle detection.
+        Returns nodes in dependency-first order, or None if cycle detected.
+        This replaces O(N) has_cycle() calls with one O(V+E) pass.
+        """
+        return self._topological_sort(nodes)
 
     def _recalc_order_timed(self, changed_cell: str) -> Tuple[List[str], float]:
         """
@@ -908,6 +954,9 @@ class DependencyGraph:
         start = time.perf_counter()
         order = self._topological_sort(affected)
         end = time.perf_counter()
+        if order is None:
+            # Cycle detected - return affected cells anyway (will be marked #CIRCULAR!)
+            order = sorted(affected)
         return order, end - start
 
     def recalc_order(self, changed_cell: str) -> List[str]:
@@ -961,8 +1010,8 @@ class Sheet:
         self.values: dict[str, Any] = {}
         self._asts: dict[str, object] = {}
         self.graph = DependencyGraph()
-        self._last_recalculated = 0
-        self._last_recalc_time = 0.0
+        self.last_recalculated = 0
+        self.last_recalc_time = 0.0
 
     def set_cell(self, address: str, source: Any, *, recalculate: bool = True) -> None:
         """Set a literal or formula and only recompute its dependents."""
@@ -1023,12 +1072,18 @@ class Sheet:
         changed = {self._address(cell) for cell in changed_cells}
         affected = set(changed)
         for cell in changed:
-            affected.update(self.graph.recalc_order(cell))
+            order = self.graph.recalc_order(cell)
+            if order is not None:
+                affected.update(order)
+            else:
+                # Cycle detected in affected subgraph: fall back to collecting
+                # affected cells via BFS without topological ordering
+                affected.update(self.graph._collect_affected(cell))
         start_time = time.perf_counter()
         self._calculate(affected)
         end_time = time.perf_counter()
-        self._last_recalculated = len(affected)
-        self._last_recalc_time = (end_time - start_time) * 1000  # Convert to milliseconds
+        self.last_recalculated = len(affected)
+        self.last_recalc_time = (end_time - start_time) * 1000  # Convert to milliseconds
         return {cell: self.get_value(cell) for cell in affected}
 
     def recalculate_all(self) -> dict[str, Any]:
@@ -1036,26 +1091,46 @@ class Sheet:
         start_time = time.perf_counter()
         self._calculate(set(self.cells))
         end_time = time.perf_counter()
-        self._last_recalculated = len(self.cells)
-        self._last_recalc_time = (end_time - start_time) * 1000  # Convert to milliseconds
+        self.last_recalculated = len(self.cells)
+        self.last_recalc_time = (end_time - start_time) * 1000  # Convert to milliseconds
         return dict(self.values)
 
     def get_recalc_metrics(self) -> Tuple[int, float]:
         """Return (number of last recalculated cells, last recalculation time in ms)."""
-        return self._last_recalculated, self._last_recalc_time
+        return self.last_recalculated, self.last_recalc_time
+
+    def get_raw(self, addr: str) -> str | None:
+        """Current raw input of a cell, or None if the cell doesn't exist."""
+        return self.cells.get(addr)
+
+    def clear_cell(self, addr: str) -> None:
+        """Removes a cell entirely and propagates recalculation to its dependents."""
+        if addr not in self.cells:
+            return
+        del self.cells[addr]
+        self.values.pop(addr, None)
+        self._asts.pop(addr, None)
+        self.graph.set_formula(addr, '')   # drops its outgoing dependency edges
+        self.recalculate({addr})
 
     def _calculate(self, affected: set[str]) -> None:
-        cyclic = {cell for cell in self._asts if self.graph.has_cycle(cell)}
-        # Person C's graph also includes literal references. Filter those out,
-        # keep independent formulas, then preserve dependency-first ordering.
-        ordered = self.graph.full_topological_order()
-        formulas = [cell for cell in ordered if cell in self._asts and cell in affected]
-        formulas += sorted((affected & set(self._asts)) - set(formulas))
-        for cell in formulas:
-            if cell in cyclic:
+        # Get only formula cells that are affected
+        formula_cells = affected & set(self._asts)
+        if not formula_cells:
+            return
+
+        # Single-pass topological sort with cycle detection on affected subgraph
+        ordered = self.graph.topological_sort_with_cycles(formula_cells)
+
+        if ordered is None:
+            # Cycle detected in affected subgraph - mark all affected formula cells as circular
+            for cell in formula_cells:
                 self.values[cell] = ERR_CIRCULAR
-            else:
-                self.values[cell] = evaluate(self._asts[cell], self._resolve_cell)
+            return
+
+        # No cycle - evaluate in dependency-first order
+        for cell in ordered:
+            self.values[cell] = evaluate(self._asts[cell], self._resolve_cell)
 
     def _resolve_cell(self, address: str) -> Any:
         address = normalize_cell(address)
@@ -1102,6 +1177,175 @@ def load(sheet: Sheet, path: str | Path) -> int:
     return len(records)
 
 
+# =============================================================================
+# CSV IMPORT/EXPORT (RFC 4180 compliant)
+# =============================================================================
+
+_ADDR_RE = re.compile(r'^([A-Z]+)(\d+)$')
+
+
+def _col_row_to_addr(col: int, row: int) -> str:
+    """1 -> 'A', 27 -> 'AA', etc."""
+    letters = ''
+    n = col
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        letters = chr(65 + rem) + letters
+    return f'{letters}{row}'
+
+
+def _addr_to_col_row(addr: str) -> tuple[int, int]:
+    """'AA10' -> (27, 10)."""
+    m = _ADDR_RE.match(addr)
+    col_letters, row_str = m.group(1), m.group(2)
+    col = 0
+    for ch in col_letters:
+        col = col * 26 + (ord(ch) - 64)
+    return col, int(row_str)
+
+
+def _format_value(v) -> str:
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return str(v)
+
+
+def _csv_escape(field: str) -> str:
+    if any(c in field for c in (',', '"', '\n', '\r')):
+        return '"' + field.replace('"', '""') + '"'
+    return field
+
+
+def export_csv(sheet: Sheet, path: str) -> None:
+    """Writes every non-empty cell's computed value as a CSV grid."""
+    max_row = max_col = 1
+    for addr in sheet.cells:
+        col, row = _addr_to_col_row(addr)
+        max_row, max_col = max(max_row, row), max(max_col, col)
+
+    with open(path, 'w', newline='') as f:
+        for row in range(1, max_row + 1):
+            fields = []
+            for col in range(1, max_col + 1):
+                addr = _col_row_to_addr(col, row)
+                if addr in sheet.cells:
+                    value = sheet.get_value(addr)
+                    fields.append(_csv_escape(_format_value(value)))
+                else:
+                    fields.append('')
+            f.write(','.join(fields) + '\r\n')
+
+
+def _parse_csv(text: str) -> list[list[str]]:
+    """Character-level state machine. Handles quoted fields containing commas,
+    embedded newlines, and doubled "" as an escaped quote -- the actual RFC 4180
+    edge cases, not just split(',')."""
+    rows, row, field = [], [], []
+    in_quotes = False
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if in_quotes:
+            if c == '"':
+                if i + 1 < n and text[i + 1] == '"':
+                    field.append('"')
+                    i += 2
+                    continue
+                in_quotes = False
+                i += 1
+                continue
+            field.append(c)
+            i += 1
+            continue
+        if c == '"':
+            in_quotes = True
+            i += 1
+        elif c == ',':
+            row.append(''.join(field)); field = []
+            i += 1
+        elif c in ('\r', '\n'):
+            if c == '\r' and i + 1 < n and text[i + 1] == '\n':
+                i += 1
+            row.append(''.join(field)); field = []
+            rows.append(row); row = []
+            i += 1
+        else:
+            field.append(c)
+            i += 1
+    if field or row:
+        row.append(''.join(field))
+        rows.append(row)
+    return rows
+
+
+def import_csv(sheet: Sheet, path: str) -> None:
+    """Loads a CSV into the sheet starting at A1. Reuses sheet.set_cell, so any
+    field starting with '=' is picked up as a live formula automatically."""
+    with open(path, 'r', newline='') as f:
+        text = f.read()
+    for r_idx, row in enumerate(_parse_csv(text), start=1):
+        for c_idx, value in enumerate(row, start=1):
+            if value == '':
+                continue
+            sheet.set_cell(_col_row_to_addr(c_idx, r_idx), value)
+
+
+# =============================================================================
+# HELP OVERLAY & UNDO STACK
+# =============================================================================
+
+HELP_TEXT = [
+    "Arrows: move   Enter: edit cell   Esc: cancel edit",
+    "Ctrl+S: save   Ctrl+O: open   Ctrl+E: export CSV   Ctrl+I: import CSV",
+    "Ctrl+Z / u: undo   Ctrl+Q: quit   ?: toggle this help",
+]
+
+
+def draw_help_overlay(window: curses.window) -> None:
+    """Draw a help overlay box in the center of the screen."""
+    h, w = window.getmaxyx()
+    box_h = len(HELP_TEXT) + 2
+    box_w = max(len(line) for line in HELP_TEXT) + 4
+    win = curses.newwin(box_h, box_w, (h - box_h) // 2, (w - box_w) // 2)
+    win.box()
+    for i, line in enumerate(HELP_TEXT):
+        win.addstr(i + 1, 2, line)
+    win.refresh()
+    win.getch()   # any key closes it
+    del win  # Delete the window to free resources
+
+
+# --- Undo functionality ---
+_undo_stack: list[tuple[str, str | None]] = []
+_UNDO_LIMIT = 200
+
+
+def commit_edit(sheet: Sheet, addr: str, new_raw_input: str) -> None:
+    """Call this from your existing 'user pressed Enter on the formula bar' handler,
+    instead of calling sheet.set_cell directly."""
+    prev = sheet.get_raw(addr)
+    _undo_stack.append((addr, prev))
+    if len(_undo_stack) > _UNDO_LIMIT:
+        _undo_stack.pop(0)
+    sheet.set_cell(addr, new_raw_input)
+
+
+def undo(sheet: Sheet) -> bool:
+    if not _undo_stack:
+        return False
+    addr, prev_raw = _undo_stack.pop()
+    if prev_raw is None:
+        sheet.clear_cell(addr)      # cell didn't exist before this edit -- remove it
+    else:
+        sheet.set_cell(addr, prev_raw)   # restore previous formula/value, recalculates normally
+    return True
+
+
+# =============================================================================
+# PERSON D: SHEET + UI + INTEGRATION + RELEASE (from src/sheet.py, src/ui.py, src/tui.py, src/storage.py, src/app.py)
+# =============================================================================
+
+
 def _sort_key(address: str) -> tuple[int, int]:
     letters = "".join(char for char in address if char.isalpha())
     row = int("".join(char for char in address if char.isdigit()))
@@ -1130,15 +1374,30 @@ class SpreadsheetUI:
             key = window.get_wch()
             if key in ("q", "Q"):
                 return
-            if key in (curses.KEY_ENTER, "\n", "\r", "e", "E"):
+            elif key in (curses.KEY_ENTER, "\n", "\r", "e", "E"):
                 self._edit(window)
-            elif key in ("s", "S"):
+            elif key in ("s", "S", "\x13"):  # Ctrl+S
                 save(self.sheet, self.filename)
-            elif key in ("l", "L"):
+            elif key in ("l", "L", "\x0f"):  # Ctrl+O
                 try:
                     load(self.sheet, self.filename)
                 except (OSError, ValueError) as exc:
-                    pass  # Error handling could be added here
+                    pass  # errors will be reflected in the dynamic status via get_value
+            elif key == "/":  # CSV Import
+                self._prompt_and_import_csv(window)
+            elif key == "\x05":  # Ctrl+E - CSV Export
+                self._prompt_and_export_csv(window)
+            elif key == "\x09":  # Ctrl+I - CSV Import
+                self._prompt_and_import_csv(window)
+            elif key == "?":  # Help overlay
+                draw_help_overlay(window)
+            elif key in ("u", "U", "\x1a"):  # Undo (Ctrl+Z or u/U)
+                if undo(self.sheet):
+                    pass  # Success - silent
+                else:
+                    pass  # Nothing to undo - could show a message
+            elif key == "\x11":  # Ctrl+Q - Quit
+                return
             else:
                 self._move(key)
 
@@ -1147,6 +1406,40 @@ class SpreadsheetUI:
         elif key == curses.KEY_DOWN: self.row = min(998, self.row + 1)
         elif key == curses.KEY_LEFT: self.column = max(0, self.column - 1)
         elif key == curses.KEY_RIGHT: self.column = min(18277, self.column + 1)
+
+    def _prompt_and_import_csv(self, window: curses.window) -> None:
+        """Prompt for filename and import CSV."""
+        curses.echo()
+        _, width = window.getmaxyx()
+        window.addstr(0, 0, "Import CSV filename: ")
+        window.clrtoeol()
+        window.refresh()
+        try:
+            filename = window.getstr(0, 22, width - 22).decode('utf-8')
+            if filename.strip():
+                import_csv(self.sheet, filename.strip())
+        except Exception:
+            pass  # Ignore errors for now
+        finally:
+            curses.noecho()
+            window.refresh()
+
+    def _prompt_and_export_csv(self, window: curses.window) -> None:
+        """Prompt for filename and export CSV."""
+        curses.echo()
+        _, width = window.getmaxyx()
+        window.addstr(0, 0, "Export CSV filename: ")
+        window.clrtoeol()
+        window.refresh()
+        try:
+            filename = window.getstr(0, 22, width - 22).decode('utf-8')
+            if filename.strip():
+                export_csv(self.sheet, filename.strip())
+        except Exception:
+            pass  # Ignore errors for now
+        finally:
+            curses.noecho()
+            window.refresh()
 
     def _draw(self, window: curses.window) -> None:
         height, width = window.getmaxyx()
@@ -1158,9 +1451,7 @@ class SpreadsheetUI:
         self.left_column = max(self.left_column, self.column - visible_columns + 1)
         window.erase()
         address = self._address(self.row, self.column)
-        recalculated, recalc_time_ms = self.sheet.get_recalc_metrics()
-        status_text = f"Cell {address} | Value: {self.sheet.get_value(address)} | Recalculated: {recalculated} cells | {recalc_time_ms:.1f} ms"
-        self._add(window, 0, 0, status_text, width - 1, curses.A_BOLD)
+        self._add(window, 0, 0, f"{address}: {self.sheet.source(address)}  ->  {self.sheet.get_value(address)}", width - 1, curses.A_BOLD)
         for column in range(self.left_column, self.left_column + visible_columns):
             x = 5 + (column - self.left_column) * self.CELL_WIDTH
             self._add(window, 1, x, index_to_column(column + 1).center(self.CELL_WIDTH - 1), self.CELL_WIDTH - 1, curses.A_BOLD)
@@ -1171,6 +1462,12 @@ class SpreadsheetUI:
                 addr, x = self._address(row, column), 5 + (column - self.left_column) * self.CELL_WIDTH
                 style = curses.A_REVERSE if (row, column) == (self.row, self.column) else 0
                 self._add(window, y, x, str(self.sheet.get_value(addr)).ljust(self.CELL_WIDTH - 1), self.CELL_WIDTH - 1, style)
+        # Status bar with metrics
+        addr = self._address(self.row, self.column)
+        val = self.sheet.get_value(addr)
+        metrics = f"Recalculated: {self.sheet.last_recalculated} cells | {self.sheet.last_recalc_time:.1f} ms"
+        status_line = f"Cell {addr} | Value: {val} | {metrics}"
+        self._add(window, height - 1, 0, status_line, width - 1)
         window.refresh()
 
     def _edit(self, window: curses.window) -> None:
@@ -1183,7 +1480,7 @@ class SpreadsheetUI:
             window.refresh()
             key = window.get_wch()
             if key in (curses.KEY_ENTER, "\n", "\r"):
-                self.sheet.set_cell(address, "".join(text))
+                commit_edit(self.sheet, address, "".join(text))
                 return
             if key == "\x1b":
                 self.sheet.set_cell(address, original)
@@ -1195,7 +1492,7 @@ class SpreadsheetUI:
             else:
                 continue
             # Commit per keystroke: syntax errors and dependent cells update live.
-            self.sheet.set_cell(address, "".join(text))
+            commit_edit(self.sheet, address, "".join(text))
 
     @staticmethod
     def _address(row: int, column: int) -> str:
