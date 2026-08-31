@@ -1,2 +1,2 @@
 track = "B"
-pitch = "Hand-built spreadsheet formula engine with recursive-descent parser, dependency graph, and incremental recalculation"
+pitch = "LATTICE: A spreadsheet engine, built from scratch — zero deps, hand-written parser, incremental recalc, single-file bonus"

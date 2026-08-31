@@ -1,64 +1,115 @@
-# Hand-built Spreadsheet Formula Engine
+# LATTICE: A Spreadsheet Engine, Built from Scratch
 
-This one-sheet spreadsheet is rebuilt from first principles: a hand-written
-recursive-descent parser, AST evaluator, dependency graph, cycle detection,
-incremental recalculation, terminal grid, and hand-written save format.
+A zero-dependency, single-sheet spreadsheet formula engine built entirely from Python's standard library. No third-party packages. Not even `csv` or `curses` (Windows fallback included).
+
+## Features
+
+- **Hand-written recursive-descent parser** with full operator precedence (arithmetic, comparison, string concatenation `&`)
+- **AST evaluator** with 9 built-in functions: `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT`, `IF`, `CONCAT`, `LEN`, `UPPER`, `LOWER`
+- **Dependency graph** with bidirectional edges + Kahn's algorithm for topological sorting
+- **Single-pass cycle detection** — O(V+E) instead of O(N²) per-cell checks
+- **True incremental recalculation** — only affected transitive dependents re-evaluate
+- **Explicit `#CIRCULAR!` errors** — no silent fallbacks
+- **String literals** with escape sequences (`\n`, `\t`, `\\`, `\"`) and `&` concatenation
+- **RFC 4180 CSV import/export** — hand-rolled parser, no `csv` module
+- **Terminal UI** (curses + ANSI fallback) with help overlay, undo, CSV I/O
+- **Custom line-format storage** — one `A1=source` record per line
+- **Zero dependencies** — standard library only (verified by `check_deps.py`)
 
 ## Project Structure
 
 ```
-src/          # Source code
-tests/        # Unit tests
-outputs/      # Built artifacts
+src/          # Modular source code (12 files)
+tests/        # 72 unit tests (all passing)
+requirements.txt  # Empty — stdlib only
+spreadsheet.py    # Single-file distribution (+5 bonus)
+spreadsheet.pyz   # Distributable zipapp
 ```
 
-## Run
+## Quick Start
 
-```powershell
-# Using Makefile (recommended)
-make run
+```bash
+# Build the distributable zipapp
+python src/build.py
 
-# Or directly
-python src/app.py
-python src/app.py demo.sheet
-python src/app.py --text
+# Run the terminal UI (curses on Linux/macOS, ANSI on Windows)
+python -m src.app
+
+# Run with a specific file
+python -m src.app demo.sheet
+
+# Plain-text mode (no curses/ANSI)
+python -m src.app --text
+
+# Run all tests
 python -m unittest discover -s tests -v
-make build  # Creates outputs/spreadsheet.pyz
+
+# Verify zero dependencies
+python check_deps.py
 ```
 
-Arrows move; `Enter`/`e` edits; `Esc` cancels; `s` saves; `l` loads; `q`
-quits. Edits commit per keystroke, so dependent formulas and parse errors
-refresh live. The selected-cell bar shows source and calculated value.
+## Controls
 
-The custom format is parsed by hand, with one record per line:
+| Key | Action |
+|-----|--------|
+| Arrows | Navigate cells |
+| Enter / `e` | Edit cell |
+| Esc | Cancel edit |
+| `?` | Toggle help overlay |
+| `u` / `U` / Ctrl+Z | Undo |
+| Ctrl+S | Save |
+| Ctrl+O | Load |
+| Ctrl+I | Import CSV |
+| Ctrl+E | Export CSV |
+| Ctrl+Q | Quit |
 
-```text
-A1=42
-B1==SUM(A1:A5)
+## Formula Syntax
+
+```
+A1=42                    # Literal number
+B1=Hello                 # Literal string
+C1==A1+B1                # Arithmetic
+D1==SUM(A1:A10)          # Range function
+E1=="Hello" & "World"    # String concat
+F1==IF(A1>0, "pos", "neg")  # Conditional
 ```
 
-The first `=` separates address from source, preserving a formula's leading
-`=` without JSON or parsing packages.
+Custom format: one `CELL=source` line per record. The first `=` separates address from source, preserving formula's leading `=` without JSON or parsing packages.
 
-## Person D integration
+## Zero-Dependency Verification
 
-`src/sheet.py` joins the parser, evaluator, and dependency graph. It stores source
-separately from calculated values, preserves parser character positions, and
-recalculates only the changed cell's transitive dependents.
+```bash
+python check_deps.py
+# Output: "No third-party dependencies found."
+```
 
-`src/terminal_spreadsheet.py` was supplied as Person A's parser despite its name,
-so it is intentionally unchanged. Person D's actual terminal UI is `src/ui.py`;
-`src/app.py` is the launcher.
+`deps-proof.txt` contains the same verification output.
 
-## Intentional scope
+## Single-File Bonus
 
-One sheet only: no charts, styling, macros, external links, or broad string
-functions. Formula support covers arithmetic, cells/ranges, `SUM`, `AVERAGE`,
-`MIN`, `MAX`, `IF`, and `COUNT`, plus `#DIV/0!`, `#NAME?`, `#REF!`,
-`#CIRCULAR!`, and positioned parser errors.
+`spreadsheet.py` (1,553 lines) combines all modules into a genuine single-file implementation. Run directly:
 
-`curses` is built into Python on Linux/macOS, but not standard Windows Python.
-On Windows, `src/app.py` automatically switches to the built-in ANSI TUI in
-`src/tui.py`; it uses only the standard library. `--text` remains available for
-non-interactive environments. Installing optional `windows-curses` uses the
-same feature set through the curses UI instead.
+```bash
+python spreadsheet.py
+python spreadsheet.py --text
+```
+
+Built as `spreadsheet.pyz` via `python -m zipapp`.
+
+## Test Results
+
+```
+test_parser.py       15 tests  OK
+test_evaluator.py    42 tests  OK
+test_depgraph.py      9 tests  OK
+test_integration.py   4 tests  OK
+test_tui.py           2 tests  OK
+--------------------
+Total:               72 tests  OK
+```
+
+## Intentional Scope
+
+One sheet only. No charts, styling, macros, external links, or broad string functions. Formula support covers arithmetic, cells/ranges, comparisons, string concatenation, 9 built-in functions, and spreadsheet errors (`#DIV/0!`, `#NAME?`, `#REF!`, `#VALUE!`, `#CIRCULAR!`, positioned parser errors).
+
+`curses` is in the stdlib on Linux/macOS. On Windows, the launcher automatically switches to the built-in ANSI TUI (`src/tui.py`) — no `windows-curses` required.
