@@ -11,18 +11,17 @@ Core responsibilities:
 - full_topological_order(): Full graph topological sort for initial load
 """
 
-import re
 import time
-from typing import List, Set, Dict, Optional, Tuple
+from typing import List, Set, Dict, Tuple
 from collections import deque
+
+# Import AST-based reference extraction from parser
+from src.parser import parse_formula, referenced_cells, FormulaError
 
 
 # =============================================================================
 # CELL ADDRESS HELPERS
 # =============================================================================
-
-_CELL_REF_PATTERN = re.compile(r'([A-Za-z]+[0-9]+)')
-_RANGE_PATTERN = re.compile(r'([A-Za-z]+[0-9]+):([A-Za-z]+[0-9]+)')
 
 
 def normalize_cell(cell: str) -> str:
@@ -76,63 +75,27 @@ def parse_cell(cell: str) -> tuple[int, int]:
     return col_idx, row_idx
 
 
-def expand_range(start_cell: str, end_cell: str) -> List[str]:
-    """
-    Expand a range like A1:B3 into individual cell addresses.
-    Order: column-major (A1, B1, A2, B2, A3, B3) for consistency.
-    """
-    start_col, start_row = parse_cell(start_cell)
-    end_col, end_row = parse_cell(end_cell)
-
-    # Ensure proper ordering
-    min_col = min(start_col, end_col)
-    max_col = max(start_col, end_col)
-    min_row = min(start_row, end_row)
-    max_row = max(start_row, end_row)
-
-    cells = []
-    for row in range(min_row, max_row + 1):
-        for col in range(min_col, max_col + 1):
-            col_letters = index_to_column(col)
-            cells.append(f"{col_letters}{row}")
-    return cells
-
-
 # =============================================================================
 # REFERENCE EXTRACTION
 # =============================================================================
 
 def extract_refs(formula: str) -> List[str]:
     """
-    Extract all cell references from a formula string.
+    Extract all cell references from a formula string using AST-based parsing.
     Expands ranges into individual cell addresses.
     Returns deduplicated list (deterministic order via sorting).
     """
     if not formula or not formula.startswith('='):
         return []
 
-    # Remove leading '='
-    expr = formula[1:]
-
-    refs: Set[str] = set()
-
-    # First, find and expand ranges (e.g., A1:B3)
-    # We need to process ranges before individual refs to avoid double-counting
-    range_matches = list(_RANGE_PATTERN.finditer(expr))
-    for match in range_matches:
-        start_cell = match.group(1)
-        end_cell = match.group(2)
-        expanded = expand_range(start_cell, end_cell)
-        refs.update(expanded)
-
-    # Then find individual cell references
-    # This will also match refs inside ranges, but set handles deduplication
-    cell_matches = _CELL_REF_PATTERN.findall(expr)
-    for cell in cell_matches:
-        refs.add(normalize_cell(cell))
-
-    # Return sorted for deterministic output
-    return sorted(refs)
+    try:
+        # Parse formula into AST, then extract references
+        ast = parse_formula(formula)
+        refs = referenced_cells(ast)
+        return sorted(refs)
+    except FormulaError:
+        # If parsing fails, fall back to empty list (invalid formula)
+        return []
 
 
 # =============================================================================
@@ -278,6 +241,7 @@ class DependencyGraph:
         Kahn's algorithm for topological sorting of a subgraph.
         Only considers dependency edges between nodes in the given set.
         Returns nodes in dependency-first order (dependencies before dependents).
+        If a cycle is detected, falls back to returning remaining nodes in sorted order.
         Uses sorted iteration for deterministic output.
         """
         if not nodes:
@@ -305,7 +269,6 @@ class DependencyGraph:
                     indegree[dep] -= 1
                     if indegree[dep] == 0:
                         # Insert in sorted position to maintain deterministic order
-                        # (could also re-sort the whole queue each time)
                         inserted = False
                         for i, existing in enumerate(zero_queue):
                             if dep < existing:
@@ -316,19 +279,88 @@ class DependencyGraph:
                             zero_queue.append(dep)
 
         # If not all nodes processed, there's a cycle in the subgraph
-        # (should not happen if has_cycle was checked first, but handle gracefully)
+        # Fall back to some order for remaining nodes
         if len(result) != len(nodes):
-            # Fall back to some order for remaining nodes
             remaining = nodes - set(result)
             result.extend(sorted(remaining))
 
         return result
+
+    def _topological_sort_with_cycles(self, nodes: Set[str]) -> Tuple[List[str], Set[str]]:
+        """
+        Kahn's algorithm for topological sorting of a subgraph with cycle detection.
+        Returns (order, cyclic_nodes) where cyclic_nodes are nodes that couldn't be
+        topologically sorted (part of cycles in the subgraph).
+        """
+        if not nodes:
+            return [], set()
+
+        # Calculate in-degree for each node (only counting edges within the set)
+        indegree: Dict[str, int] = {node: 0 for node in nodes}
+
+        for node in nodes:
+            for dep in self.deps.get(node, set()):
+                if dep in nodes:
+                    indegree[node] += 1
+
+        # Queue of nodes with zero in-degree (process in sorted order for determinism)
+        zero_queue = deque(sorted([n for n in nodes if indegree[n] == 0]))
+
+        result = []
+        while zero_queue:
+            node = zero_queue.popleft()
+            result.append(node)
+
+            # Decrease in-degree of dependents
+            for dep in self.dependents.get(node, set()):
+                if dep in indegree:
+                    indegree[dep] -= 1
+                    if indegree[dep] == 0:
+                        # Insert in sorted position to maintain deterministic order
+                        inserted = False
+                        for i, existing in enumerate(zero_queue):
+                            if dep < existing:
+                                zero_queue.insert(i, dep)
+                                inserted = True
+                                break
+                        if not inserted:
+                            zero_queue.append(dep)
+
+        # Nodes not in result are part of cycles
+        cyclic_nodes = nodes - set(result)
+
+        return result, cyclic_nodes
+
+    def topological_sort_with_cycles(self, nodes: Set[str]) -> Tuple[List[str], Set[str]]:
+        """
+        Public method to get topological order and cyclic nodes for a subgraph.
+        """
+        return self._topological_sort_with_cycles(nodes)
+
+    def full_topological_order(self) -> List[str]:
+        """
+        Return all nodes in the graph in topological order.
+        Used when loading a saved spreadsheet to determine evaluation order.
+        Includes all nodes that appear in either deps or dependents.
+        Cyclic nodes are appended at the end in sorted order.
+        """
+        # Collect all nodes from both directions
+        all_nodes: Set[str] = set()
+        all_nodes.update(self.deps.keys())
+        for dep_set in self.deps.values():
+            all_nodes.update(dep_set)
+        all_nodes.update(self.dependents.keys())
+        for dep_set in self.dependents.values():
+            all_nodes.update(dep_set)
+
+        return self._topological_sort(all_nodes)
 
     def _recalc_order_timed(self, changed_cell: str) -> Tuple[List[str], float]:
         """
         Return cells that need recalculation after changed_cell is modified,
         in dependency-first order (dependencies before dependents), and the elapsed time.
         Does not include changed_cell itself.
+        Cyclic nodes are appended at the end in sorted order.
         """
         affected = self._collect_affected(changed_cell)
         start = time.perf_counter()
@@ -341,6 +373,7 @@ class DependencyGraph:
         Return cells that need recalculation after changed_cell is modified,
         in dependency-first order (dependencies before dependents).
         Does not include changed_cell itself.
+        Cyclic nodes are appended at the end in sorted order.
         """
         order, _ = self._recalc_order_timed(changed_cell)
         return order
@@ -350,22 +383,65 @@ class DependencyGraph:
         Return (number of affected cells, elapsed time in seconds) for the transitive dependents
         of changed_cell (excluding changed_cell itself).
         """
-        order, elapsed = self._recalc_order_timed(changed_cell)
-        return len(order), elapsed
+        affected = self._collect_affected(changed_cell)
+        start = time.perf_counter()
+        order = self._topological_sort(affected)
+        end = time.perf_counter()
+        return len(order), end - start
 
-    def full_topological_order(self) -> List[str]:
+    def topological_sort(self, nodes: Set[str]) -> List[str]:
         """
-        Return all nodes in the graph in topological order.
-        Used when loading a saved spreadsheet to determine evaluation order.
-        Includes all nodes that appear in either deps or dependents.
+        Return the given nodes in topological order (dependencies before dependents).
+        Only considers dependency edges between nodes in the given set.
+        Used for incremental recalculation on a subgraph.
+        Cyclic nodes are appended at the end in sorted order.
         """
-        # Collect all nodes from both directions
-        all_nodes: Set[str] = set()
-        all_nodes.update(self.deps.keys())
-        for dep_set in self.deps.values():
-            all_nodes.update(dep_set)
-        all_nodes.update(self.dependents.keys())
-        for dep_set in self.dependents.values():
-            all_nodes.update(dep_set)
+        return self._topological_sort(nodes)
 
-        return self._topological_sort(all_nodes)
+    def topological_sort_with_cycles(self, nodes: Set[str]) -> Tuple[List[str], Set[str]]:
+        """
+        Return the given nodes in topological order, plus the set of nodes involved in cycles.
+        Used for incremental recalculation with cycle detection.
+        """
+        if not nodes:
+            return [], set()
+
+        # Calculate in-degree for each node (only counting edges within the set)
+        indegree: Dict[str, int] = {node: 0 for node in nodes}
+
+        for node in nodes:
+            for dep in self.deps.get(node, set()):
+                if dep in nodes:
+                    indegree[node] += 1
+
+        # Queue of nodes with zero in-degree (process in sorted order for determinism)
+        zero_queue = deque(sorted([n for n in nodes if indegree[n] == 0]))
+
+        result = []
+        while zero_queue:
+            node = zero_queue.popleft()
+            result.append(node)
+
+            # Decrease in-degree of dependents
+            for dep in self.dependents.get(node, set()):
+                if dep in indegree:
+                    indegree[dep] -= 1
+                    if indegree[dep] == 0:
+                        # Insert in sorted position to maintain deterministic order
+                        inserted = False
+                        for i, existing in enumerate(zero_queue):
+                            if dep < existing:
+                                zero_queue.insert(i, dep)
+                                inserted = True
+                                break
+                        if not inserted:
+                            zero_queue.append(dep)
+
+        # Nodes not in result are part of cycles
+        cyclic = nodes - set(result)
+        # For deterministic output, sort cyclic nodes
+        cyclic_sorted = sorted(cyclic)
+        # Append cyclic nodes at the end
+        result.extend(cyclic_sorted)
+
+        return result, cyclic

@@ -1,0 +1,1 @@
+- [Help Overlay Feature](help_overlay_feature.md) — Added help overlay triggered by '?' key with functional Ctrl+key combinations for both UIs

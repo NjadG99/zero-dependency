@@ -53,7 +53,7 @@ def tokenize(source: str) -> list[Token]:
     while i < len(source):
         char, position = source[i], i + offset
         if char.isspace(): i += 1
-        elif char in "+-*/^(),:": tokens.append(Token(char, char, position)); i += 1
+        elif char in "+-*/^(),:&": tokens.append(Token(char, char, position)); i += 1
         elif char in "<>=":
             next_char = source[i + 1] if i + 1 < len(source) else ""
             if char in "<>" and next_char == "=":
@@ -71,6 +71,14 @@ def tokenize(source: str) -> list[Token]:
             match = re.match(r"[A-Za-z]+[0-9]*", source[i:]); assert match
             word = match.group().upper()
             tokens.append(Token("CELL" if any(c.isdigit() for c in word) else "NAME", word, position)); i += len(word)
+        elif char == '"':
+            match = re.match(r'"(?:[^"\\]|\\.)*"', source[i:])
+            if not match: raise FormulaError("unterminated string literal", position)
+            string_text = match.group()
+            # Remove surrounding quotes and handle escape sequences
+            value = string_text[1:-1].replace('\\"', '"').replace('\\\\', '\\')
+            tokens.append(Token("STRING", value, position))
+            i += len(string_text)
         else: raise FormulaError(f"unexpected character '{char}'", position)
     tokens.append(Token("EOF", "", len(source) + offset)); return tokens
 
@@ -80,6 +88,8 @@ class Number: value: float
 class Cell: address: str
 @dataclass(frozen=True)
 class Range: start: str; end: str
+@dataclass(frozen=True)
+class String: value: str
 @dataclass(frozen=True)
 class Unary: operator: str; operand: object
 @dataclass(frozen=True)
@@ -108,7 +118,7 @@ class Parser:
         return node
     def sum(self) -> object:
         node = self.term()
-        while self.current.kind in ("+", "-"): node = Binary(self.eat(self.current.kind).kind, node, self.term())
+        while self.current.kind in ("+", "-", "&"): node = Binary(self.eat(self.current.kind).kind, node, self.term())
         return node
     def term(self) -> object:
         node = self.power()
@@ -124,6 +134,7 @@ class Parser:
     def primary(self) -> object:
         token = self.current
         if token.kind == "NUMBER": self.eat("NUMBER"); return Number(float(token.text))
+        if token.kind == "STRING": self.eat("STRING"); return String(token.text)
         if token.kind == "CELL":
             self.eat("CELL")
             try: start = normalise_cell(token.text)
@@ -160,6 +171,7 @@ def referenced_cells(node: object) -> set[str]:
     if isinstance(node, Cell): return {node.address}
     if isinstance(node, Range): return set(expand_range(node.start, node.end))
     if isinstance(node, Number): return set()
+    if isinstance(node, String): return set()
     if isinstance(node, Unary): return referenced_cells(node.operand)
     if isinstance(node, Binary): return referenced_cells(node.left) | referenced_cells(node.right)
     if isinstance(node, Call): return set().union(*(referenced_cells(arg) for arg in node.arguments)) if node.arguments else set()

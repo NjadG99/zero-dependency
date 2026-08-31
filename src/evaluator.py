@@ -111,6 +111,11 @@ def _is_call_node(node: Any) -> bool:
             isinstance(getattr(node, 'arguments', None), (tuple, list)))
 
 
+def _is_string_node(node: Any) -> bool:
+    """Check if node is a STRING node (has value attribute that's a string)."""
+    return hasattr(node, 'value') and isinstance(getattr(node, 'value', None), str)
+
+
 def evaluate(node: Any, resolver: Resolver) -> Any:
     """Evaluate an AST node with the given resolver function.
 
@@ -127,6 +132,10 @@ def evaluate(node: Any, resolver: Resolver) -> Any:
 
     # NUMBER node
     if _is_number_node(node):
+        return node.value
+
+    # STRING node
+    if _is_string_node(node):
         return node.value
 
     # CELL node - resolve through resolver
@@ -309,6 +318,11 @@ def evaluate_if(node: Call, resolver: Resolver) -> Any:
 @dataclass(frozen=True)
 class Number:
     value: float
+
+
+@dataclass(frozen=True)
+class String:
+    value: str
 
 
 @dataclass(frozen=True)

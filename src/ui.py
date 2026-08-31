@@ -7,6 +7,55 @@ from pathlib import Path
 from src.depgraph import index_to_column
 from src.sheet import Sheet
 from src.storage import load, save
+from src import csv_io
+
+
+# Help text for the overlay
+HELP_TEXT = [
+    "Arrows: move   Enter: edit cell   Esc: cancel edit",
+    "Ctrl+S: save   Ctrl+O: open   Ctrl+E: export CSV   Ctrl+I: import CSV",
+    "Ctrl+Z / u: undo   Ctrl+Q: quit   ?: toggle this help",
+]
+
+
+def draw_help_overlay(window: curses.window) -> None:
+    """Draw a help overlay box in the center of the screen."""
+    h, w = window.getmaxyx()
+    box_h = len(HELP_TEXT) + 2
+    box_w = max(len(line) for line in HELP_TEXT) + 4
+    win = curses.newwin(box_h, box_w, (h - box_h) // 2, (w - box_w) // 2)
+    win.box()
+    for i, line in enumerate(HELP_TEXT):
+        win.addstr(i + 1, 2, line)
+    win.refresh()
+    win.getch()   # any key closes it
+    del win  # Delete the window to free resources
+
+
+# --- Undo functionality ---
+_undo_stack: list[tuple[str, str | None]] = []
+_UNDO_LIMIT = 200
+
+
+def commit_edit(sheet: Sheet, addr: str, new_raw_input: str) -> None:
+    """Call this from your existing 'user pressed Enter on the formula bar' handler,
+    instead of calling sheet.set_cell directly."""
+    prev = sheet.get_raw(addr)
+    _undo_stack.append((addr, prev))
+    if len(_undo_stack) > _UNDO_LIMIT:
+        _undo_stack.pop(0)
+    sheet.set_cell(addr, new_raw_input)
+
+
+def undo(sheet: Sheet) -> bool:
+    if not _undo_stack:
+        return False
+    addr, prev_raw = _undo_stack.pop()
+    if prev_raw is None:
+        sheet.clear_cell(addr)      # cell didn't exist before this edit — remove it
+    else:
+        sheet.set_cell(addr, prev_raw)   # restore previous formula/value, recalculates normally
+    return True
 
 
 class SpreadsheetUI:
@@ -27,15 +76,30 @@ class SpreadsheetUI:
             key = window.get_wch()
             if key in ("q", "Q"):
                 return
-            if key in (curses.KEY_ENTER, "\n", "\r", "e", "E"):
+            elif key in (curses.KEY_ENTER, "\n", "\r", "e", "E"):
                 self._edit(window)
-            elif key in ("s", "S"):
+            elif key in ("s", "S", "\x13"):  # Ctrl+S
                 save(self.sheet, self.filename)
-            elif key in ("l", "L"):
+            elif key in ("l", "L", "\x0f"):  # Ctrl+O
                 try:
                     load(self.sheet, self.filename)
                 except (OSError, ValueError) as exc:
                     pass  # errors will be reflected in the dynamic status via get_value
+            elif key == "/":  # CSV Import
+                self._prompt_and_import_csv(window)
+            elif key == "\x05":  # Ctrl+E - CSV Export
+                self._prompt_and_export_csv(window)
+            elif key == "\x09":  # Ctrl+I - CSV Import
+                self._prompt_and_import_csv(window)
+            elif key == "?":  # Help overlay
+                draw_help_overlay(window)
+            elif key in ("u", "U", "\x1a"):  # Undo (Ctrl+Z or u/U)
+                if undo(self.sheet):
+                    pass  # Success - silent
+                else:
+                    pass  # Nothing to undo - could show a message
+            elif key == "\x11":  # Ctrl+Q - Quit
+                return
             else:
                 self._move(key)
 
@@ -44,6 +108,40 @@ class SpreadsheetUI:
         elif key == curses.KEY_DOWN: self.row = min(998, self.row + 1)
         elif key == curses.KEY_LEFT: self.column = max(0, self.column - 1)
         elif key == curses.KEY_RIGHT: self.column = min(18277, self.column + 1)
+
+    def _prompt_and_import_csv(self, window: curses.window) -> None:
+        """Prompt for filename and import CSV."""
+        curses.echo()
+        _, width = window.getmaxyx()
+        window.addstr(0, 0, "Import CSV filename: ")
+        window.clrtoeol()
+        window.refresh()
+        try:
+            filename = window.getstr(0, 22, width - 22).decode('utf-8')
+            if filename.strip():
+                csv_io.import_csv(self.sheet, filename.strip())
+        except Exception:
+            pass  # Ignore errors for now
+        finally:
+            curses.noecho()
+            window.refresh()
+
+    def _prompt_and_export_csv(self, window: curses.window) -> None:
+        """Prompt for filename and export CSV."""
+        curses.echo()
+        _, width = window.getmaxyx()
+        window.addstr(0, 0, "Export CSV filename: ")
+        window.clrtoeol()
+        window.refresh()
+        try:
+            filename = window.getstr(0, 22, width - 22).decode('utf-8')
+            if filename.strip():
+                csv_io.export_csv(self.sheet, filename.strip())
+        except Exception:
+            pass  # Ignore errors for now
+        finally:
+            curses.noecho()
+            window.refresh()
 
     def _draw(self, window: curses.window) -> None:
         height, width = window.getmaxyx()
@@ -84,6 +182,7 @@ class SpreadsheetUI:
             window.refresh()
             key = window.get_wch()
             if key in (curses.KEY_ENTER, "\n", "\r"):
+                commit_edit(self.sheet, address, "".join(text))
                 return
             if key == "\x1b":
                 self.sheet.set_cell(address, original)
@@ -95,7 +194,7 @@ class SpreadsheetUI:
             else:
                 continue
             # Commit per keystroke: syntax errors and dependent cells update live.
-            self.sheet.set_cell(address, "".join(text))
+            commit_edit(self.sheet, address, "".join(text))
 
     @staticmethod
     def _address(row: int, column: int) -> str:

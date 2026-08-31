@@ -15,6 +15,71 @@ from src.sheet import Sheet
 from src.storage import load, save
 
 
+# Help text for the overlay
+HELP_TEXT = [
+    "Arrows: move   Enter: edit cell   Esc: cancel edit",
+    "Ctrl+S: save   Ctrl+O: open   Ctrl+E: export CSV   Ctrl+I: import CSV",
+    "Ctrl+Z / u: undo   Ctrl+Q: quit   ?: toggle this help",
+]
+
+
+def draw_help_overlay() -> None:
+    """Draw a help overlay using ANSI escape sequences."""
+    # Save current cursor position
+    sys.stdout.write("\x1b7")
+
+    # Calculate dimensions
+    box_h = len(HELP_TEXT) + 2
+    box_w = max(len(line) for line in HELP_TEXT) + 4
+
+    # Get terminal size
+    width, height = shutil.get_terminal_size((100, 30))
+    start_row = (height - box_h) // 2
+    start_col = (width - box_w) // 2
+
+    # Draw the box
+    # Top border
+    sys.stdout.write(f"\x1b[{start_row};{start_col}H+")
+    sys.stdout.write("-" * (box_w - 2))
+    sys.stdout.write("+")
+
+    # Middle rows with help text
+    for i, line in enumerate(HELP_TEXT):
+        sys.stdout.write(f"\x1b[{start_row + 1 + i};{start_col}H| {line}")
+        # Pad with spaces to fill the box width
+        padding = " " * (box_w - 2 - len(line))
+        sys.stdout.write(padding + "|")
+
+    # Bottom border
+    sys.stdout.write(f"\x1b[{start_row + box_h};{start_col}H+")
+    sys.stdout.write("-" * (box_w - 2))
+    sys.stdout.write("+")
+
+    sys.stdout.flush()
+
+    # Wait for any key press
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.getch()
+        else:
+            import termios
+            import tty
+            fd = sys.stdin.fileno()
+            old_settings = termios.tcgetattr(fd)
+            try:
+                tty.setraw(fd)
+                sys.stdin.read(1)
+            finally:
+                termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+    except Exception:
+        pass  # If we can't read a key, just continue
+
+    # Restore cursor position and clear the overlay by redrawing the screen
+    sys.stdout.write("\x1b8\x1b[2J")
+    sys.stdout.flush()
+
+
 class TerminalUI:
     CELL_WIDTH = 13
 
@@ -39,6 +104,14 @@ class TerminalUI:
                     self._save()
                 elif key == "LOAD":
                     self._load()
+                elif key == "HELP":
+                    draw_help_overlay()
+                    # After help overlay closes, redraw the screen
+                    continue
+                elif key == "EXPORT_CSV":
+                    self._prompt_and_export_csv()
+                elif key == "IMPORT_CSV":
+                    self._prompt_and_import_csv()
                 else:
                     self._move(key)
         finally:
@@ -101,14 +174,20 @@ class TerminalUI:
         # they must stay ordinary text characters, otherwise `SUM` becomes
         # `UM` and evaluates as an unknown function.
         if not editing:
-            if key in ("q", "Q"):
+            if key in ("q", "Q", "\x11"):
                 return "QUIT"
             if key in ("e", "E"):
                 return "EDIT"
             if key in ("s", "S", "\x13"):
                 return "SAVE"
-            if key in ("l", "L"):
+            if key in ("l", "L", "\x0f"):
                 return "LOAD"
+            if key == "\x05":  # Ctrl+E
+                return "EXPORT_CSV"
+            if key == "\x09":  # Ctrl+I
+                return "IMPORT_CSV"
+            if key == "?":
+                return "HELP"
         return key
 
     # -- rendering -------------------------------------------------------
@@ -192,3 +271,33 @@ class TerminalUI:
             self.status = f"Loaded {load(self.sheet, self.filename)} cells from {self.filename}"
         except (OSError, ValueError) as exc:
             self.status = f"Load error: {exc}"
+
+    def _prompt_and_import_csv(self) -> None:
+        """Prompt for filename and import CSV."""
+        self._leave_terminal()
+        try:
+            filename = input("Import CSV filename: ").strip()
+            if filename:
+                csv_io.import_csv(self.sheet, filename)
+                self.status = f"Imported {filename}"
+            else:
+                self.status = "Import cancelled"
+        except Exception as exc:
+            self.status = f"Import error: {exc}"
+        finally:
+            self._enter_terminal()
+
+    def _prompt_and_export_csv(self) -> None:
+        """Prompt for filename and export CSV."""
+        self._leave_terminal()
+        try:
+            filename = input("Export CSV filename: ").strip()
+            if filename:
+                csv_io.export_csv(self.sheet, filename)
+                self.status = f"Exported {filename}"
+            else:
+                self.status = "Export cancelled"
+        except Exception as exc:
+            self.status = f"Export error: {exc}"
+        finally:
+            self._enter_terminal()

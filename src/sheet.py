@@ -13,7 +13,7 @@ from typing import Any, Iterable
 from src.depgraph import DependencyGraph, normalize_cell
 from src.evaluator import evaluate
 from src.functions import ERR_CIRCULAR, ERR_REF
-from src.terminal_spreadsheet import FormulaError, normalise_cell, parse_formula
+from src.parser import FormulaError, normalise_cell, parse_formula
 
 
 ERR_PARSE = "#PARSE!"
@@ -98,7 +98,13 @@ class Sheet:
         changed = {self._address(cell) for cell in changed_cells}
         affected = set(changed)
         for cell in changed:
-            affected.update(self.graph.recalc_order(cell))
+            order = self.graph.recalc_order(cell)
+            if order is not None:
+                affected.update(order)
+            else:
+                # Cycle detected in affected subgraph: fall back to collecting
+                # affected cells via BFS without topological ordering
+                affected.update(self.graph._collect_affected(cell))
         self._calculate(affected)
         result = {cell: self.get_value(cell) for cell in affected}
         end = time.perf_counter()
@@ -117,17 +123,16 @@ class Sheet:
         return result
 
     def _calculate(self, affected: set[str]) -> None:
-        cyclic = {cell for cell in self._asts if self.graph.has_cycle(cell)}
-        # Person C's graph also includes literal references. Filter those out,
-        # keep independent formulas, then preserve dependency-first ordering.
-        ordered = self.graph.full_topological_order()
-        formulas = [cell for cell in ordered if cell in self._asts and cell in affected]
-        formulas += sorted((affected & set(self._asts)) - set(formulas))
-        for cell in formulas:
-            if cell in cyclic:
-                self.values[cell] = ERR_CIRCULAR
-            else:
-                self.values[cell] = evaluate(self._asts[cell], self._resolve_cell)
+        # Only check cycles on affected formula cells (incremental)
+        # Single topological sort with cycle detection instead of N separate has_cycle calls
+        affected_formulas = affected & set(self._asts)
+        ordered, cyclic = self.graph.topological_sort_with_cycles(affected_formulas)
+        # Evaluate non-cyclic cells in dependency order
+        for cell in ordered:
+            self.values[cell] = evaluate(self._asts[cell], self._resolve_cell)
+        # Mark cyclic cells as circular reference errors
+        for cell in cyclic:
+            self.values[cell] = ERR_CIRCULAR
 
     def _resolve_cell(self, address: str) -> Any:
         address = normalize_cell(address)
@@ -157,3 +162,18 @@ class Sheet:
     def load(self, path: str | Path) -> int:
         from src.storage import load
         return load(self, path)
+
+    # --- additive, not part of the frozen contract, safe to add ---
+    def get_raw(self, addr: str) -> str | None:
+        """Current raw input of a cell, or None if the cell doesn't exist."""
+        return self.cells.get(addr)
+
+    def clear_cell(self, addr: str) -> None:
+        """Removes a cell entirely and propagates recalculation to its dependents."""
+        if addr not in self.cells:
+            return
+        del self.cells[addr]
+        self.values.pop(addr, None)
+        self._asts.pop(addr, None)
+        self.graph.set_formula(addr, '')   # drops its outgoing dependency edges
+        self.recalculate({addr})

@@ -26,6 +26,13 @@ This documents every instance where we used Python standard library functionalit
   - Implemented our own simple `address=value` format with manual parsing
   - Used `str.partition()` and string manipulation instead of JSON parsers
 
+## Data Interchange
+- **csv module** → Hand-rolled RFC 4180 reader/writer (state machine, handles quoted fields with embedded commas/newlines and doubled-quote escaping)
+  - Implemented character-level state machine parser that handles all RFC 4180 edge cases
+  - Custom writer that properly quotes fields containing special characters
+  - No dependency on Python's built-in `csv` module
+  - Exports computed values (not formulas) to match Excel/Sheets behavior
+
 ## Terminal UI
 - **rich / textual / blessed** → stdlib `curses` with raw ANSI fallback
   - Used Python's built-in `curses` module for Linux/macOS terminal UI
